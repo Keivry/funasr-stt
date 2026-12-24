@@ -2,16 +2,18 @@
 """FunASR OpenAI-Compatible API Server — Pure CPU version.
 
 默认使用 Qwen3-ASR-1.7B，并支持两阶段热词检索：
-第一遍用轻量模型识别 -> 拼音/文本相似度检索 Top-K 热词 ->
+第一遍用轻量模型识别 -> 拼音滑窗对齐与常用词过滤检索 Top-K 热词 ->
 第二遍把热词注入 Qwen3-ASR 的 context -> 守卫校验后返回。
 """
 
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import tempfile
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -38,19 +40,28 @@ def _env_int(name: str, default: int) -> int:
 
 def _env_float(name: str, default: float) -> float:
     try:
-        return float(os.getenv(name, str(default)))
+        value = float(os.getenv(name, str(default)))
     except ValueError:
         return default
+    return value if math.isfinite(value) else default
 
 
 # Qwen3-ASR 在 CPU 上默认用 fp32；内存紧张时可用 FUNASR_QWEN_DTYPE=bf16 覆盖。
 QWEN_DTYPE = os.getenv("FUNASR_QWEN_DTYPE", "fp32")
 NCPU = _env_int("FUNASR_NCPU", 0)
 HOTWORD_TOP_K = _env_int("FUNASR_HOTWORD_TOP_K", 3)
-HOTWORD_MIN_SCORE = _env_float("FUNASR_HOTWORD_MIN_SCORE", 0.8)
+HOTWORD_MIN_SCORE = _env_float("FUNASR_HOTWORD_MIN_SCORE", 0.9)
+HOTWORD_MIN_SCORE_FLOOR = 0.9
+HOTWORD_LONGER_MARGIN = 0.1
 # 词频达到该阈值的词视为常用词，命中后不主动注入热词，避免把日常用语改成热词。
-HOTWORD_COMMON_WORD_FREQ = _env_int("FUNASR_HOTWORD_COMMON_WORD_FREQ", 20)
-# 仅记录命中候选、不实际注入，用于观察真实流量下的误报情况。
+_HOTWORD_COMMON_WORD_FREQ = _env_int("FUNASR_HOTWORD_COMMON_WORD_FREQ", 1)
+if _HOTWORD_COMMON_WORD_FREQ <= 0:
+    logger.warning(
+        "FUNASR_HOTWORD_COMMON_WORD_FREQ must be positive; falling back to 1"
+    )
+    _HOTWORD_COMMON_WORD_FREQ = 1
+HOTWORD_COMMON_WORD_FREQ = _HOTWORD_COMMON_WORD_FREQ
+# 仅在整个两阶段 Qwen 分支生效：只记录命中候选、不实际注入，用于观察真实流量下的误报。
 HOTWORD_DRY_RUN = os.getenv("FUNASR_HOTWORD_DRY_RUN", "0").lower() in (
     "1",
     "true",
@@ -152,8 +163,19 @@ def dedupe(items: List[str]) -> List[str]:
     return out
 
 
+@lru_cache(maxsize=1024)
+def _normalize_with_positions(text: str) -> Tuple[str, Tuple[int, ...]]:
+    lowered = text.lower()
+    chars = []
+    positions = []
+    for match in re.finditer(r"[^\W_]", lowered):
+        chars.append(match.group(0))
+        positions.append(match.start())
+    return "".join(chars), tuple(positions)
+
+
 def _normalize_text(text: str) -> str:
-    return re.sub(r"[\s\W_]+", "", text.lower())
+    return _normalize_with_positions(text)[0]
 
 
 @lru_cache(maxsize=8192)
@@ -169,49 +191,106 @@ def _char_pinyin(ch: str) -> Tuple[str, Optional[str], str]:
     return ch, None, ""
 
 
+@lru_cache(maxsize=4096)
+def _text_pinyin(text: str) -> Tuple[Tuple[str, Optional[str], str], ...]:
+    from pypinyin import Style, lazy_pinyin
+
+    result = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if "\u4e00" <= text[index] <= "\u9fff":
+            end = index
+            while end < length and "\u4e00" <= text[end] <= "\u9fff":
+                end += 1
+            run = text[index:end]
+            initials = lazy_pinyin(run, style=Style.INITIALS, strict=False)
+            finals = lazy_pinyin(run, style=Style.FINALS, strict=False)
+            tones = lazy_pinyin(
+                run, style=Style.TONE3, neutral_tone_with_five=True
+            )
+            if len(initials) == len(finals) == len(tones) == len(run):
+                for initial, final, raw in zip(initials, finals, tones):
+                    raw = raw.lower()
+                    tone = raw[-1] if raw and raw[-1] in "12345" else ""
+                    result.append((initial.lower(), final.lower(), tone))
+            else:
+                result.extend(_char_pinyin(ch) for ch in run)
+            index = end
+        else:
+            result.append((text[index], None, ""))
+            index += 1
+    return tuple(result)
+
+
 _COMMON_WORD_FREQ = None
+_COMMON_WORD_LOCK = threading.Lock()
 
 
 def _common_word_freq():
     global _COMMON_WORD_FREQ
     if _COMMON_WORD_FREQ is None:
-        try:
-            import jieba
+        with _COMMON_WORD_LOCK:
+            if _COMMON_WORD_FREQ is None:
+                try:
+                    import jieba
 
-            jieba.initialize()
-            _COMMON_WORD_FREQ = jieba.dt.FREQ
-        except Exception as e:
-            logger.warning("Failed to load jieba dictionary: %s", e)
-            _COMMON_WORD_FREQ = {}
+                    jieba.initialize()
+                    _COMMON_WORD_FREQ = jieba.dt.FREQ
+                except Exception as e:
+                    logger.warning("Failed to load jieba dictionary: %s", e)
+                    _COMMON_WORD_FREQ = {}
     return _COMMON_WORD_FREQ
 
 
-@lru_cache(maxsize=4096)
-def _is_common_phrase(window: str) -> bool:
-    freq_map = _common_word_freq()
-    if freq_map.get(window, 0) >= HOTWORD_COMMON_WORD_FREQ:
-        return True
-    try:
-        import jieba
-
-        tokens = jieba.lcut(window)
-    except Exception:
-        return False
-    if len(tokens) < 2 or any(len(token) < 2 for token in tokens):
-        return False
-    return all(freq_map.get(token, 0) >= HOTWORD_COMMON_WORD_FREQ for token in tokens)
-
-
 @lru_cache(maxsize=1024)
-def _common_word_spans(text: str) -> Tuple[Tuple[int, int], ...]:
+def _common_word_cut_positions(text: str) -> frozenset:
     freq_map = _common_word_freq()
-    spans = []
+    cuts = set()
     length = len(text)
     for start in range(length):
         for size in range(2, min(8, length - start) + 1):
             if freq_map.get(text[start : start + size], 0) >= HOTWORD_COMMON_WORD_FREQ:
-                spans.append((start, start + size))
-    return tuple(spans)
+                cuts.update(range(start + 1, start + size))
+    return frozenset(cuts)
+
+
+def _find_occurrences(
+    text: str,
+    needle: str,
+    original: Optional[str] = None,
+    positions: Optional[Tuple[int, ...]] = None,
+) -> List[int]:
+    starts = []
+    if not needle:
+        return starts
+    ascii_needle = all(ch.isascii() and ch.isalnum() for ch in needle)
+    pos = text.find(needle)
+    while pos != -1:
+        if ascii_needle:
+            end = pos + len(needle)
+            if original is not None and positions is not None:
+                left_idx = positions[pos] - 1
+                right_idx = positions[end - 1] + 1
+                left_ok = left_idx < 0 or not (
+                    original[left_idx].isascii() and original[left_idx].isalnum()
+                )
+                right_ok = right_idx >= len(original) or not (
+                    original[right_idx].isascii() and original[right_idx].isalnum()
+                )
+            else:
+                left_ok = pos == 0 or not (
+                    text[pos - 1].isascii() and text[pos - 1].isalnum()
+                )
+                right_ok = end == len(text) or not (
+                    text[end].isascii() and text[end].isalnum()
+                )
+            if left_ok and right_ok:
+                starts.append(pos)
+        else:
+            starts.append(pos)
+        pos = text.find(needle, pos + 1)
+    return starts
 
 
 def _syllable_score(
@@ -224,7 +303,7 @@ def _syllable_score(
     if af is None or bf is None:
         return 1.0 if af is None and bf is None and ai == bi else 0.0
     if ai == bi and af == bf:
-        return 1.0 if at == bt else 0.93
+        return 1.0 if at == bt else 0.75
     if ai == bi:
         return 0.65 + 0.25 * (fuzz.ratio(af, bf) / 100.0)
     if af == bf:
@@ -239,23 +318,24 @@ class HotwordRetriever:
         self.hotwords: List[str] = []
         self._norm: List[str] = []
         self._py: List[Tuple[Tuple[str, Optional[str], str], ...]] = []
+        self._py_toneless: List[Tuple[Tuple[str, Optional[str]], ...]] = []
         self._py_key: List[str] = []
         self._seen = set()
+        self._lengths = set()
         for hw in hotwords:
             norm = _normalize_text(hw)
             if len(norm) < 2 or norm in self._seen:
                 continue
-            py = tuple(_char_pinyin(ch) for ch in norm)
+            py = _text_pinyin(norm)
             self._seen.add(norm)
+            self._lengths.add(len(norm))
             self.hotwords.append(hw)
             self._norm.append(norm)
             self._py.append(py)
+            self._py_toneless.append(tuple((initial, final) for initial, final, _ in py))
             self._py_key.append(
                 "".join(initial + (final or "") for initial, final, _ in py)
             )
-
-    def _is_common_word(self, window: str) -> bool:
-        return window in self._seen or _is_common_phrase(window)
 
     def retrieve_matches(
         self,
@@ -267,39 +347,80 @@ class HotwordRetriever:
 
         top_k = HOTWORD_TOP_K if top_k is None else top_k
         min_score = HOTWORD_MIN_SCORE if min_score is None else min_score
+        if not math.isfinite(min_score):
+            min_score = HOTWORD_MIN_SCORE_FLOOR
+        min_score = max(min_score, HOTWORD_MIN_SCORE_FLOOR)
         if not self.hotwords or not text.strip() or top_k <= 0:
             return []
 
-        text_norm = _normalize_text(text)
+        text_norm, positions = _normalize_with_positions(text)
         if len(text_norm) < 2:
             return []
-        text_py = tuple(_char_pinyin(ch) for ch in text_norm)
+        text_py = _text_pinyin(text_norm)
+        text_toneless = tuple((initial, final) for initial, final, _ in text_py)
+        common_freq = _common_word_freq()
 
         protected_spans = []
+        present_hotwords = set()
         for known in self._seen:
-            start = text_norm.find(known)
-            while start != -1:
+            for start in _find_occurrences(text_norm, known, text.lower(), positions):
                 protected_spans.append((start, start + len(known)))
-                start = text_norm.find(known, start + 1)
-        common_spans = _common_word_spans(text_norm)
+                present_hotwords.add(known)
+        cut_positions = _common_word_cut_positions(text_norm)
+
+        char_positions = {}
+        for idx, ch in enumerate(text_norm):
+            char_positions.setdefault(ch, []).append(idx)
+
+        text_len = len(text_norm)
+        py_windows = {}
+        for n in self._lengths:
+            if n > text_len:
+                continue
+            index = {}
+            for pos in range(text_len - n + 1):
+                index.setdefault(text_toneless[pos : pos + n], []).append(pos)
+            py_windows[n] = index
 
         scored = []
-        for hw, hw_norm, hw_py, hw_key in zip(
-            self.hotwords, self._norm, self._py, self._py_key
+        for hw, hw_norm, hw_py, hw_toneless, hw_key in zip(
+            self.hotwords,
+            self._norm,
+            self._py,
+            self._py_toneless,
+            self._py_key,
         ):
             n = len(hw_norm)
-            if n > len(text_norm) or hw_norm in text_norm:
+            if n > text_len or hw_norm in present_hotwords:
+                continue
+            starts = set()
+            for offset, ch in enumerate(hw_norm):
+                for idx in char_positions.get(ch, ()):
+                    pos = idx - offset
+                    if 0 <= pos <= text_len - n:
+                        starts.add(pos)
+            for pos in py_windows[n].get(hw_toneless, ()):
+                starts.add(pos)
+            if not starts:
                 continue
             best_score = 0.0
             best_pos = -1
-            for pos in range(len(text_norm) - n + 1):
+            for pos in starts:
                 end = pos + n
+                if pos in cut_positions or end in cut_positions:
+                    continue
                 window = text_norm[pos:end]
-                if window in self._seen:
+                if (
+                    window in self._seen
+                    or common_freq.get(window, 0) >= HOTWORD_COMMON_WORD_FREQ
+                ):
                     continue
-                if any(pos < pe and start < end for start, pe in protected_spans):
-                    continue
-                if any((ts < pos < te) or (ts < end < te) for ts, te in common_spans):
+                if any(
+                    pos < pe
+                    and ps < end
+                    and not (pos <= ps and pe <= end and end - pos > pe - ps)
+                    for ps, pe in protected_spans
+                ):
                     continue
                 score = 0.0
                 for hw_syl, text_syl in zip(hw_py, text_py[pos:end]):
@@ -311,8 +432,6 @@ class HotwordRetriever:
                     a == b for a, b in zip(hw_norm, window)
                 ):
                     continue
-                if self._is_common_word(window):
-                    continue
                 best_score = score
                 best_pos = pos
             if best_pos >= 0:
@@ -322,19 +441,34 @@ class HotwordRetriever:
         scored.sort(key=lambda item: (item[0], item[4] - item[3]), reverse=True)
 
         selected = []
-        selected_py: List[str] = []
-        used_spans: List[Tuple[int, int]] = []
         for score, hw, hw_key, start, end, window in scored:
-            if any(not (end <= s or start >= e) for s, e in used_spans):
+            overlaps = [
+                idx
+                for idx, item in enumerate(selected)
+                if not (end <= item[4] or start >= item[5])
+            ]
+            if overlaps:
+                overlap_items = [selected[idx] for idx in overlaps]
+                can_replace = all(
+                    end - start > item[5] - item[4]
+                    and score >= item[2] - HOTWORD_LONGER_MARGIN
+                    for item in overlap_items
+                )
+                if not can_replace:
+                    continue
+                for idx in sorted(overlaps, reverse=True):
+                    selected.pop(idx)
+            if any(
+                fuzz.ratio(hw_key, item[3]) / 100.0 >= 0.92 for item in selected
+            ):
                 continue
-            if any(fuzz.ratio(hw_key, sp) / 100.0 >= 0.92 for sp in selected_py):
-                continue
-            selected.append((hw, window, score))
-            selected_py.append(hw_key)
-            used_spans.append((start, end))
-            if len(selected) >= top_k:
-                break
-        return selected
+            selected.append((hw, window, score, hw_key, start, end))
+
+        selected.sort(key=lambda item: item[2], reverse=True)
+        return [
+            (hw, window, score)
+            for hw, window, score, _, _, _ in selected[:top_k]
+        ]
 
     def retrieve(
         self,
@@ -590,6 +724,13 @@ def main():
             load_model("sensevoice")
         except Exception:
             logger.exception("Failed to preload first-pass model 'sensevoice'")
+    try:
+        _common_word_freq()
+        global_hotwords = load_hotword_file(HOTWORD_FILE)
+        if global_hotwords:
+            get_retriever(global_hotwords)
+    except Exception:
+        logger.exception("Failed to preload hotword dictionary")
     uvicorn.run(app, host=args.host, port=args.port)
 
 

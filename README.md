@@ -77,13 +77,14 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
 | `FUNASR_NCPU` | `0` | CPU 线程数；`0` 表示自动取 `min(cpu_count, 16)` |
 | `FUNASR_HOTWORD_FILE` | 空 | 全局热词表路径（每行一个词，或逗号分隔） |
 | `FUNASR_HOTWORD_TOP_K` | `3` | 每句检索的热词数量 |
-| `FUNASR_HOTWORD_MIN_SCORE` | `0.8` | 等长滑窗拼音对齐的最低相似度 |
-| `FUNASR_HOTWORD_COMMON_WORD_FREQ` | `20` | 词频不低于该值的词视为常用词，不主动注入 |
-| `FUNASR_HOTWORD_DRY_RUN` | `0` | 设为 `1` 时只记录命中候选、不实际注入，用于观察误报 |
+| `FUNASR_HOTWORD_MIN_SCORE` | `0.9` | 等长滑窗拼音对齐的最低相似度；代码强制安全下限 `0.9`，仅支持调高 |
+| `FUNASR_HOTWORD_COMMON_WORD_FREQ` | `1` | 词频不低于该值的词视为常用词，不主动注入；必须为正整数 |
+| `FUNASR_HOTWORD_DRY_RUN` | `0` | 两阶段 Qwen 模式下设为 `1` 时只记录命中候选、不实际注入，用于观察误报 |
 
 ## 说明
 
 - 热词检索采用等长滑窗拼音对齐，并过滤已识别正确的词、其它热词和常用词（基于 jieba 词频），命中候选才会注入 `context`；找不到候选时仍由主模型正常转写。
+- `FUNASR_HOTWORD_DRY_RUN` 只作用于两阶段 Qwen 流程；`two_pass=false` 或非 Qwen 模型没有候选检索阶段，仍会按原有逻辑处理热词参数。
 - 热词表建议控制在几千条以内，只保留专有名词、人名、产品名等不常见或专用词汇；不建议直接灌入完整输入法词库。
 - 两阶段模式会增加一次轻量模型推理；如果延迟紧张，可改用 `qwen3-asr-0.6b` 或 `two_pass=false`。
 - 首次启动会下载 Qwen3-ASR 模型，健康检查 `start-period` 已放宽到 600s。

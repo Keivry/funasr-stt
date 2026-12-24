@@ -1,3 +1,4 @@
-/.omo/run-continuation
-/__pycache__
+/.omo
 /hotwords.txt
+
+__pycache__
