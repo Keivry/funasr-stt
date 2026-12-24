@@ -7,9 +7,16 @@ services:
     environment:
       FUNASR_PORT: "8000"
       FUNASR_DEVICE: "${FUNASR_DEVICE:-cpu}"
-      FUNASR_MODEL: "${FUNASR_MODEL:-sensevoice}"
+      FUNASR_MODEL: "${FUNASR_MODEL:-qwen3-asr}"
+      FUNASR_QWEN_DTYPE: "${FUNASR_QWEN_DTYPE:-fp32}"
+      FUNASR_NCPU: "${FUNASR_NCPU:-0}"
+      FUNASR_HOTWORD_FILE: "${FUNASR_HOTWORD_FILE:-}"
+      FUNASR_HOTWORD_TOP_K: "${FUNASR_HOTWORD_TOP_K:-3}"
+      FUNASR_HOTWORD_MIN_SCORE: "${FUNASR_HOTWORD_MIN_SCORE:-0.45}"
     volumes:
       - funasr-cache:/root/.cache
+      # 可选：挂载全局热词表（每行一个词，或逗号分隔）
+      # - ./hotwords.txt:/app/hotwords.txt:ro
     shm_size: "2gb"
     restart: unless-stopped
 
