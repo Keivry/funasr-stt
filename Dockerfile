@@ -30,7 +30,7 @@ RUN if [ -n "$HTTP_PROXY" ]; then \
 
 RUN pip install --upgrade pip && \
     pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu && \
-    pip install funasr fastapi "uvicorn[standard]" python-multipart pypinyin rapidfuzz && \
+    pip install funasr fastapi "uvicorn[standard]" python-multipart pypinyin rapidfuzz jieba && \
     pip install "qwen-asr==0.0.6" --no-deps && \
     pip install "transformers==4.57.6" "accelerate==1.12.0" "nagisa==0.2.11" "soynlp==0.0.493" librosa soundfile
 
