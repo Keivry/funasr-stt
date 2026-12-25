@@ -1,6 +1,9 @@
+import io
+import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -92,6 +95,209 @@ class HotwordRetrieverTest(unittest.TestCase):
             self.retriever.retrieve_matches("我们下周开始复课", 3, float("nan")),
             [],
         )
+
+
+class HotwordSafetyGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.retriever = server.HotwordRetriever(
+            [
+                "流浪者",
+                "旅行者",
+                "开拓者",
+                "兑换码",
+                "天赋本",
+                "武器本",
+                "区块链",
+                "思维链",
+                "无敌帧",
+                "中科院",
+                "光锥",
+                "真斗",
+                "原神",
+                "重复",
+                "吗喽",
+                "娃哈哈",
+                "彦清",
+            ]
+        )
+
+    def test_common_phrase_plus_particle_is_not_replaced(self):
+        for text in [
+            "他正在流浪着",
+            "他正在旅行着",
+            "他正在开拓着",
+            "他在这方面很有天赋呗",
+            "这就是你拿出来的武器呗",
+            "这个项目就是一个区块啦",
+            "这孩子思维啦",
+            "他这个人真无敌着",
+            "不要伤害一个普通中科呀",
+            "这个可以兑换吗",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(self.retriever.retrieve_matches(text, 3), [])
+
+    def test_extra_common_phrases_are_not_replaced(self):
+        for text in [
+            "请开启光追",
+            "显卡开启光追之后画面更真实",
+            "你真逗",
+            "他真逗",
+            "元神出窍",
+            "他正在修炼元神",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(self.retriever.retrieve_matches(text, 3), [])
+
+    def test_pure_homophone_without_literal_overlap_is_rejected(self):
+        retriever = server.HotwordRetriever(["原石"])
+        self.assertEqual(retriever.retrieve_matches("元时", 3), [])
+
+    def test_hotword_corrections_not_blocked_by_safety_guards(self):
+        cases = {
+            "一只嘛喽": "吗喽",
+            "来一瓶哇哈哈": "娃哈哈",
+            "我叫燕青": "彦清",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                matches = self.retriever.retrieve_matches(text, 3)
+                self.assertIn(expected, [item[0] for item in matches])
+
+    def test_extra_common_phrases_env_parsing_and_match(self):
+        extra = server._parse_extra_common_phrases("真香, 盘它\n绝了")
+        self.assertEqual(extra, frozenset({"真香", "盘它", "绝了"}))
+        with mock.patch.object(
+            server, "_EXTRA_COMMON_PHRASES", server._EXTRA_COMMON_PHRASES | extra
+        ):
+            server._is_common_phrase.cache_clear()
+            try:
+                self.assertTrue(server._is_common_phrase("盘它"))
+            finally:
+                server._is_common_phrase.cache_clear()
+
+    def test_direct_injection_preserves_request_and_filters_high_freq_file_words(self):
+        filtered = server._filter_direct_hotwords(
+            ["复刻", "刃", "光追", "人工智能"],
+            [
+                "复刻",
+                "保底",
+                "流浪着",
+                "光追",
+                "真逗",
+                "人工智能",
+                "华为",
+                "中科院",
+                "派蒙",
+                "猫又",
+                "秩序",
+            ],
+        )
+        self.assertEqual(
+            filtered,
+            ["复刻", "光追", "人工智能", "保底", "华为", "中科院", "派蒙", "猫又"],
+        )
+
+
+class DirectInjectionBranchTest(unittest.IsolatedAsyncioTestCase):
+    async def test_qwen_single_pass_keeps_explicit_hotwords_and_filters_file(self):
+        upload = server.UploadFile(file=io.BytesIO(b"audio"), filename="audio.wav")
+        captured = {}
+
+        def fake_run_generate(model, audio_path, language, extra=None):
+            captured["extra"] = extra
+            return [{"text": "测试"}]
+
+        with (
+            mock.patch.object(
+                server,
+                "load_hotword_file",
+                return_value=["复刻", "流浪着", "华为"],
+            ),
+            mock.patch.object(
+                server, "_run_generate", side_effect=fake_run_generate
+            ),
+        ):
+            response = await server.transcribe(
+                file=upload,
+                model="qwen3-asr",
+                hotwords="复刻,光追",
+                context=None,
+                response_format="json",
+                two_pass=False,
+            )
+
+        self.assertEqual(captured["extra"]["context"], "热词：复刻、光追、华为")
+        self.assertEqual(json.loads(response.body), {"text": "测试"})
+
+    async def test_paraformer_receives_filtered_file_hotwords(self):
+        upload = server.UploadFile(file=io.BytesIO(b"audio"), filename="audio.wav")
+        captured = {}
+
+        def fake_run_generate(model, audio_path, language, extra=None):
+            captured["extra"] = extra
+            return [{"text": "测试"}]
+
+        with (
+            mock.patch.object(
+                server,
+                "load_hotword_file",
+                return_value=["流浪着", "华为", "派蒙"],
+            ),
+            mock.patch.object(
+                server, "_run_generate", side_effect=fake_run_generate
+            ),
+        ):
+            response = await server.transcribe(
+                file=upload,
+                model="paraformer",
+                hotwords="人工智能",
+                context=None,
+                response_format="json",
+            )
+
+        self.assertEqual(captured["extra"]["hotword"], "人工智能 华为 派蒙")
+        self.assertEqual(json.loads(response.body), {"text": "测试"})
+
+    async def test_other_non_qwen_models_receive_expected_hotword_fields(self):
+        cases = [
+            ("sensevoice", "postprocess_hotwords", ["人工智能", "华为"]),
+            ("fun-asr-nano", "hotwords", ["人工智能", "华为"]),
+            ("paraformer-en", None, None),
+        ]
+        for model, field, expected in cases:
+            with self.subTest(model=model):
+                upload = server.UploadFile(
+                    file=io.BytesIO(b"audio"), filename="audio.wav"
+                )
+                captured = {}
+
+                def fake_run_generate(model_name, audio_path, language, extra=None):
+                    captured["extra"] = extra
+                    return [{"text": "测试"}]
+
+                with (
+                    mock.patch.object(
+                        server,
+                        "load_hotword_file",
+                        return_value=["流浪着", "华为"],
+                    ),
+                    mock.patch.object(
+                        server, "_run_generate", side_effect=fake_run_generate
+                    ),
+                ):
+                    await server.transcribe(
+                        file=upload,
+                        model=model,
+                        hotwords="人工智能",
+                        context=None,
+                        response_format="json",
+                    )
+
+                if field is None:
+                    self.assertEqual(captured["extra"], {})
+                else:
+                    self.assertEqual(captured["extra"][field], expected)
 
 
 class CleanedHotwordFileTest(unittest.TestCase):

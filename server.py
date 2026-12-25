@@ -61,6 +61,27 @@ if _HOTWORD_COMMON_WORD_FREQ <= 0:
     )
     _HOTWORD_COMMON_WORD_FREQ = 1
 HOTWORD_COMMON_WORD_FREQ = _HOTWORD_COMMON_WORD_FREQ
+# 常见助词/语气词：滑窗把“常用词+助词”误当成热词时用于拦截。
+_HOTWORD_BOUNDARY_PARTICLES = frozenset(
+    "着了过的地得吗呢吧啊呀啦嘛呗哦哇喔嗯么哪呐咯嘞哟喽哈嘿唉哒诶喂哩啵喏啰"
+)
+def _parse_extra_common_phrases(raw: str) -> frozenset:
+    return frozenset(
+        part.strip().lower()
+        for part in re.split(r"[\n,，;；\t]+", raw)
+        if part.strip()
+    )
+
+
+# jieba 词典未收录、但属于日常/科技常用表达的短语，避免被同音热词替换。
+_EXTRA_COMMON_PHRASES = frozenset({"真逗", "光追", "元神"}) | _parse_extra_common_phrases(
+    os.getenv("FUNASR_HOTWORD_EXTRA_COMMON_PHRASES", "")
+)
+# 零字面重合时仅允许包含低频字的热词按全同音纠正（如 彦清←燕青），
+# 避免“元时→原石”这类全常用字同音误替换。
+_RARE_CHAR_FREQ_FLOOR = 1000
+# 直接注入路径只过滤极高频通用词；阈值取 1000 以免误删“华为/中科院/人工智能”等词典收录专名。
+_DIRECT_INJECTION_COMMON_FREQ = 1000
 # 仅在整个两阶段 Qwen 分支生效：只记录命中候选、不实际注入，用于观察真实流量下的误报。
 HOTWORD_DRY_RUN = os.getenv("FUNASR_HOTWORD_DRY_RUN", "0").lower() in (
     "1",
@@ -255,6 +276,83 @@ def _common_word_cut_positions(text: str) -> frozenset:
     return frozenset(cuts)
 
 
+@lru_cache(maxsize=4096)
+def _is_common_phrase(text: str) -> bool:
+    if not text:
+        return False
+    if text in _EXTRA_COMMON_PHRASES:
+        return True
+    freq_map = _common_word_freq()
+    return freq_map.get(text, 0) >= HOTWORD_COMMON_WORD_FREQ
+
+
+@lru_cache(maxsize=4096)
+def _has_rare_char(text: str) -> bool:
+    freq_map = _common_word_freq()
+    if not freq_map:
+        return False
+    return any(
+        "\u4e00" <= ch <= "\u9fff"
+        and freq_map.get(ch, 0) < _RARE_CHAR_FREQ_FLOOR
+        for ch in text
+    )
+
+
+def _has_trailing_particle_mismatch(window: str, hotword: str) -> bool:
+    if len(window) < 3 or len(window) != len(hotword):
+        return False
+    particle = window[-1]
+    if (
+        particle not in _HOTWORD_BOUNDARY_PARTICLES
+        or particle == hotword[-1]
+        or hotword[-1] in _HOTWORD_BOUNDARY_PARTICLES
+    ):
+        return False
+    return _is_common_phrase(window[:-1])
+
+
+def _looks_like_common_word_with_trailing_particle(text: str) -> bool:
+    if len(text) < 3 or text[-1] not in _HOTWORD_BOUNDARY_PARTICLES:
+        return False
+    return _is_common_phrase(text[:-1])
+
+
+@lru_cache(maxsize=4096)
+def _is_unsafe_direct_file_hotword(norm: str) -> bool:
+    if norm in _EXTRA_COMMON_PHRASES:
+        return True
+    if _common_word_freq().get(norm, 0) >= _DIRECT_INJECTION_COMMON_FREQ:
+        return True
+    return _looks_like_common_word_with_trailing_particle(norm)
+
+
+# 直接注入没有首遍文本可做滑窗校验：显式请求热词保留，仅对全局热词文件做轻量静态过滤。
+def _filter_direct_hotwords(
+    request_hotwords: List[str], file_hotwords: List[str]
+) -> List[str]:
+    filtered = []
+    seen = set()
+    for word in request_hotwords:
+        norm = _normalize_text(word)
+        if len(norm) < 2 or norm in seen:
+            continue
+        seen.add(norm)
+        filtered.append(word)
+    dropped = []
+    for word in file_hotwords:
+        norm = _normalize_text(word)
+        if len(norm) < 2 or norm in seen:
+            continue
+        if _is_unsafe_direct_file_hotword(norm):
+            dropped.append(word)
+            continue
+        seen.add(norm)
+        filtered.append(word)
+    if dropped:
+        logger.info("Direct hotword injection filtered out: %s", dropped)
+    return filtered
+
+
 def _find_occurrences(
     text: str,
     needle: str,
@@ -358,7 +456,6 @@ class HotwordRetriever:
             return []
         text_py = _text_pinyin(text_norm)
         text_toneless = tuple((initial, final) for initial, final, _ in text_py)
-        common_freq = _common_word_freq()
 
         protected_spans = []
         present_hotwords = set()
@@ -412,7 +509,8 @@ class HotwordRetriever:
                 window = text_norm[pos:end]
                 if (
                     window in self._seen
-                    or common_freq.get(window, 0) >= HOTWORD_COMMON_WORD_FREQ
+                    or _is_common_phrase(window)
+                    or _has_trailing_particle_mismatch(window, hw_norm)
                 ):
                     continue
                 if any(
@@ -428,8 +526,8 @@ class HotwordRetriever:
                 score /= n
                 if score < min_score or score <= best_score:
                     continue
-                if score < 0.93 and not any(
-                    a == b for a, b in zip(hw_norm, window)
+                if not any(a == b for a, b in zip(hw_norm, window)) and (
+                    score < 1.0 or not _has_rare_char(hw_norm)
                 ):
                     continue
                 best_score = score
@@ -597,7 +695,9 @@ async def transcribe(
             400, f"Unknown model '{model}'. Available: {list(MODEL_CONFIGS.keys())}"
         )
 
-    hotword_list = dedupe(split_hotwords(hotwords) + load_hotword_file(HOTWORD_FILE))
+    request_hotwords = dedupe(split_hotwords(hotwords))
+    file_hotwords = dedupe(load_hotword_file(HOTWORD_FILE))
+    hotword_list = dedupe(request_hotwords + file_hotwords)
 
     if model in QWEN_MODELS and hotword_list and two_pass:
         if first_pass_model not in MODEL_CONFIGS:
@@ -654,19 +754,25 @@ async def transcribe(
                     text = first_text
                     result = first_result
             else:
-                effective_context = build_context(hotword_list, context) if hotword_list else context
+                direct_hotwords = _filter_direct_hotwords(request_hotwords, file_hotwords)
+                effective_context = (
+                    build_context(direct_hotwords, context) if direct_hotwords else context
+                )
                 extra = {"context": effective_context} if effective_context else None
                 result = _run_generate(model, tmp.name, language, extra)
                 text = clean_text(result[0]["text"])
         else:
+            direct_hotwords = []
+            if model in {"paraformer", "fun-asr-nano", "sensevoice"}:
+                direct_hotwords = _filter_direct_hotwords(request_hotwords, file_hotwords)
             extra = {}
-            if hotword_list:
+            if direct_hotwords:
                 if model == "paraformer":
-                    extra["hotword"] = " ".join(hotword_list)
+                    extra["hotword"] = " ".join(direct_hotwords)
                 elif model == "fun-asr-nano":
-                    extra["hotwords"] = hotword_list
+                    extra["hotwords"] = direct_hotwords
                 elif model == "sensevoice":
-                    extra["postprocess_hotwords"] = hotword_list
+                    extra["postprocess_hotwords"] = direct_hotwords
             result = _run_generate(model, tmp.name, language, extra)
             text = clean_text(result[0]["text"])
 
